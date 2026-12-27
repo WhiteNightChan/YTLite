@@ -1,0 +1,337 @@
+name: '[CUSTOM-LINUX] Create YouTube Plus app'
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_tweaks:
+        description: "Inject Tweaks"
+        type: boolean
+        required: true
+        default: true
+      enable_ytextensions:
+        description: "Integrate OpenYouTubeSafariExtension"
+        type: boolean
+        required: true
+        default: false
+      create_cyan:
+        description: "Generate .cyan file"
+        type: boolean
+        required: true
+        default: false
+      create_tf:
+        description: "Generate .zip for TrollFools"
+        type: boolean
+        required: true
+        default: false
+      ipa_url:
+        description: "URL to the decrypted IPA file"
+        default: ""
+        required: false
+        type: string
+      tweak_url:
+        description: "URL to YTLite DEB file"
+        default: ""
+        required: false
+        type: string
+      tweak_version:
+        description: "The version of the tweak to use. Enter the version manually from dayanch96/YTLite/releases or leave default"
+        default: "5.2b4"
+        required: true
+        type: string
+      display_name:
+        description: "App Name (Optional)"
+        default: "YouTube"
+        required: true
+        type: string
+      bundle_id:
+        description: "BundleID (Optional)"
+        default: "com.google.ios.youtube"
+        required: true
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build YouTube Plus
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Main
+        uses: actions/checkout@v6
+        with:
+          path: main
+          submodules: recursive
+
+      - name: Set current datetime as env variable
+        env:
+          TZ: 'Asia/Tokyo'
+        run: |
+          echo "current_date=$(date +'%Y/%m/%d')" >> $GITHUB_ENV
+          echo "current_datetime=$(date +'%Y-%m-%d-%H-%M-%S')" >> $GITHUB_ENV
+
+      - name: Hide sensitive inputs
+        uses: levibostian/action-hide-sensitive-inputs@39cfbde19b3251728d2357dd0648172d1202c1ee # v1
+        with:
+          exclude_inputs: bundle_id,display_name,enable_tweaks,info_note,tweak_version
+
+      - name: Download and Validate IPA
+        run: |
+          ipa_url="${{ inputs.ipa_url }}"
+          [ -z "$ipa_url" ] && ipa_url="${{ secrets.YOUTUBE_IPA_20_33_2 }}"
+          wget "$ipa_url" --no-verbose --tries=3 --retry-connrefused -O youtube.ipa
+
+          file_type=$(file --mime-type -b youtube.ipa)
+          if [[ "$file_type" != "application/x-ios-app" && "$file_type" != "application/zip" ]]; then
+            echo "::error::Validation failed: The downloaded file is not a valid IPA. Detected type: $file_type."
+            exit 1
+          fi
+
+      - name: Read YouTube app version
+        run: |
+          python3 - <<'PY'
+          import os
+          import plistlib
+          import zipfile
+
+          with zipfile.ZipFile("youtube.ipa") as ipa:
+              info = plistlib.loads(ipa.read("Payload/YouTube.app/Info.plist"))
+
+          youtube_version = info["CFBundleVersion"]
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"youtube_version={youtube_version}\n")
+          PY
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            curl \
+            dpkg \
+            fakeroot \
+            file \
+            git \
+            libplist-utils \
+            libtinfo6 \
+            perl \
+            pipx \
+            rsync \
+            wget \
+            xz-utils \
+            zip
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Set THEOS environment variable
+        run: |
+          echo "THEOS=${{ github.workspace }}/theos" >> $GITHUB_ENV
+
+      - name: Restore Theos cache
+        if: ${{ inputs.enable_tweaks }}
+        id: theos
+        uses: actions/cache/restore@v5
+        with:
+          path: theos/
+          key: theos_linux_9bc7340_test-210562a
+
+      - name: Setup Theos
+        if: ${{ inputs.enable_tweaks && steps.theos.outputs.cache-hit != 'true' }}
+        uses: actions/checkout@v6
+        with:
+          repository: theos/theos
+          ref: 9bc73406cf80b711ef4d02c15ff1dedc4478a275
+          path: theos
+          submodules: recursive
+
+      - name: Install iOS toolchain
+        if: ${{ inputs.enable_tweaks && steps.theos.outputs.cache-hit != 'true' }}
+        run: |
+          mkdir -p "$THEOS/toolchain"
+          curl -sL https://github.com/L1ghtmann/llvm-project/releases/download/test-210562a/iOSToolchain-$(uname -m).tar.xz | tar -xJf - -C "$THEOS/toolchain/"
+          test -x "$THEOS/toolchain/linux/iphone/bin/clang"
+
+      - name: Download iOS SDK
+        if: ${{ inputs.enable_tweaks && steps.theos.outputs.cache-hit != 'true' }}
+        run: |
+          git clone --quiet -n --depth=1 --filter=tree:0 https://github.com/theos/sdks/
+          cd sdks
+          git sparse-checkout set --no-cone iPhoneOS16.5.sdk
+          git checkout
+          mv iPhoneOS16.5.sdk "$THEOS/sdks/"
+          cd ..
+          rm -rf sdks
+
+      - name: Save Theos cache
+        if: ${{ inputs.enable_tweaks && steps.theos.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: theos/
+          key: theos_linux_9bc7340_test-210562a
+
+      - name: Install cyan
+        run: pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/740d3716dcd98c20c000f12cdb88f1f0b2a533a4.zip
+
+      - name: Download YouTube Plus (by version)
+        if: ${{ inputs.tweak_version != '' && inputs.tweak_url == '' }}
+        run: |
+          deb_url="https://github.com/dayanch96/YTLite/releases/download/v${{ inputs.tweak_version }}/com.dvntm.ytlite_${{ inputs.tweak_version }}_iphoneos-arm.deb"
+          wget "$deb_url" --no-verbose --tries=3 --retry-connrefused -O ytplus.deb
+          file_type=$(file --mime-type -b ytplus.deb)
+          if [[ "$file_type" != "application/vnd.debian.binary-package" ]]; then
+            echo "::error::Validation failed: The file is not a valid DEB file. Detected type: $file_type."
+            exit 1
+          fi
+
+      - name: Download YouTube Plus (by URL)
+        if: ${{ inputs.tweak_url != '' }}
+        run: |
+          wget "${{ inputs.tweak_url }}" --no-verbose --tries=3 --retry-connrefused -O ytplus.deb
+          file_type=$(file --mime-type -b ytplus.deb)
+          if [[ "$file_type" != "application/vnd.debian.binary-package" ]]; then
+            echo "::error::Validation failed: The file is not a valid DEB file. Detected type: $file_type."
+            exit 1
+          fi
+
+      - name: Clone YouTubeHeader
+        if: ${{ inputs.enable_tweaks }}
+        run: |
+          if [ -d "$THEOS/include/YouTubeHeader" ]; then
+            cd $THEOS/include/YouTubeHeader && git pull
+          else
+            cd $THEOS/include && git clone --quiet --depth=1 https://github.com/WhiteNightChan/YouTubeHeader.git
+          fi
+          if [ "${{ inputs.enable_tweaks }}" = "true" ]; then
+            rm -rf "$THEOS/include/YTHeaders"
+            cp -r "$THEOS/include/YouTubeHeader" "$THEOS/include/YTHeaders"
+          fi
+
+      - name: Clone PSHeader
+        if: ${{ inputs.enable_tweaks }}
+        run: |
+          if [ -d "$THEOS/include/PSHeader" ]; then
+            cd $THEOS/include/PSHeader && git pull
+          else
+            cd $THEOS/include && git clone --quiet --depth=1 https://github.com/PoomSmart/PSHeader.git
+          fi
+
+      - name: Clone Open in YouTube (Safari extension)
+        if: ${{ inputs.enable_ytextensions }}
+        run: |
+          git clone --quiet -n --depth=1 --filter=tree:0 https://github.com/BillyCurtis/OpenYouTubeSafariExtension
+          cd OpenYouTubeSafariExtension
+          git sparse-checkout set --no-cone OpenYouTubeSafariExtension.appex
+          git checkout
+          mv *.appex ..
+
+      - name: Clone Tweaks
+        if: ${{ inputs.enable_tweaks }}
+        run: |
+          # git clone --quiet --depth=1 --recurse-submodules https://github.com/therealFoxster/DontEatMyContent.git
+          git clone --quiet -b release --depth=1 https://github.com/WhiteNightChan/NoThankYouTube.git
+          git clone --quiet --depth=1 https://github.com/PoomSmart/Return-YouTube-Dislikes.git
+          git clone --quiet --depth=1 https://github.com/WhiteNightChan/YouGroupSettings.git
+          git clone --quiet --depth=1 https://github.com/bhackel/YouLoop.git
+          git clone --quiet --depth=1 https://github.com/PoomSmart/YouMute.git
+          git clone --quiet --depth=1 https://github.com/PoomSmart/YouPiP.git
+          git clone --quiet --depth=1 https://github.com/PoomSmart/YouQuality.git
+          (git init --quiet YouTube-X && git -C YouTube-X fetch --quiet --depth=1 https://github.com/PoomSmart/YouTube-X.git 48b901532f9e12152684f3326d4250efcdea61e5 && git -C YouTube-X checkout --quiet --detach FETCH_HEAD)
+          # git clone --quiet --depth=1 https://github.com/PoomSmart/YouTube-X.git
+          git clone --quiet --depth=1 https://github.com/PoomSmart/YTABConfig.git
+          git clone --quiet --depth=1 https://github.com/PoomSmart/YTABGoodies.git
+          git clone --quiet --depth=1 https://github.com/WhiteNightChan/YTAppVersionSpoofer.git
+          git clone --quiet --depth=1 https://github.com/WhiteNightChan/YTClassicDarkTheme.git
+          git clone --quiet --depth=1 https://github.com/PoomSmart/YTIcons.git
+          git clone --quiet --depth=1 https://github.com/WhiteNightChan/YTTestTweak.git
+          # git clone --quiet --depth=1 https://github.com/Tonwalter888/YTUHD.git
+          git clone --quiet --depth=1 https://github.com/PoomSmart/YTVideoOverlay.git
+          # git clone --quiet --depth=1 https://github.com/fosterbarnes/YTweaks.git
+
+      - name: Build Tweaks
+        if: ${{ inputs.enable_tweaks }}
+        run: |
+          # (cd DontEatMyContent && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../demc.deb)
+          (cd NoThankYouTube && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../ntyt.deb)
+          (cd Return-YouTube-Dislikes && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../ryd.deb)
+          (cd YouGroupSettings && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../ygs.deb)
+          (cd YouLoop && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../yl.deb)
+          (cd YouMute && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../ym.deb)
+          (cd YouPiP && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../youpip.deb)
+          (cd YouQuality && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../yq.deb)
+          (cd YouTube-X && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../ytx.deb)
+          (cd YTABConfig && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../ytabc.deb)
+          (cd YTABGoodies && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../ytabg.deb)
+          (cd YTAppVersionSpoofer && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../ytavs.deb)
+          (cd YTClassicDarkTheme && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../ytcdt.deb)
+          (cd YTIcons && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../ytis.deb)
+          (cd YTTestTweak && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../yttt.deb)
+          # (cd YTUHD && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../ytuhd.deb)
+          (cd YTVideoOverlay && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../ytvo.deb)
+          # (cd YTweaks && make clean package DEBUG=0 FINALPACKAGE=1 && mv packages/*.deb ../ytws.deb)
+
+      - name: Inject tweaks into IPA
+        run: |
+          tweaks="ytplus.deb"
+          [ "${{ inputs.enable_ytextensions }}" = "true" ] && tweaks="$tweaks OpenYouTubeSafariExtension.appex"
+
+          for i in *.deb; do
+            [ -f "$i" ] && tweaks="$tweaks $i"
+          done
+
+          cyan -i youtube.ipa -o YouTubePlus_v${{ env.youtube_version }}_${{ inputs.tweak_version }}_${{ env.current_datetime }}.ipa -uwef $tweaks -n "${{ inputs.display_name }}" -b ${{ inputs.bundle_id }}
+
+      - name: Generate .cyan file
+        if: ${{ inputs.create_cyan }}
+        run: |
+          tweaks="ytplus.deb"
+          [ "${{ inputs.enable_ytextensions }}" = "true" ] && tweaks="$tweaks OpenYouTubeSafariExtension.appex"
+
+          for f in *.deb; do
+            [ -f "$f" ] && tweaks="$tweaks $f"
+          done
+
+          cgen -uwef $tweaks -n "${{ inputs.display_name }}" -b ${{ inputs.bundle_id }} -o cyan_YouTubePlus_${{ inputs.tweak_version }}_${{ env.current_datetime }}.cyan
+
+      - name: Generate .zip file for TrollFools
+        if: ${{ inputs.create_tf }}
+        run: |
+          mkdir -p ytp_tf
+          for i in *.deb; do
+            if [ -f "$i" ]; then
+              mkdir -p tmp_deb
+              dpkg-deb -x "$i" tmp_deb
+              find tmp_deb -type f -name "*.dylib" -exec cp -R {} ytp_tf/ \;
+              find tmp_deb -type d -name "*.bundle" -exec cp -R {} ytp_tf/ \;
+              rm -rf tmp_deb
+            fi
+          done
+          cd ytp_tf
+          zip -r "../TrollFools_YouTubePlus_${{ inputs.tweak_version }}_${{ env.current_datetime }}.zip" .
+          cd ..
+          rm -rf ytp_tf
+
+      - name: Set output file list
+        id: filelist
+        run: |
+          files=""
+          files="${files}YouTubePlus_v${{ env.youtube_version }}_${{ inputs.tweak_version }}_${{ env.current_datetime }}.ipa"$'\n'
+          [ "${{ inputs.create_cyan }}" = "true" ] && files="${files}cyan_YouTubePlus_${{ inputs.tweak_version }}_${{ env.current_datetime }}.cyan"$'\n'
+          [ "${{ inputs.create_tf }}" = "true" ] && files="${files}TrollFools_YouTubePlus_${{ inputs.tweak_version }}_${{ env.current_datetime }}.zip"$'\n'
+          echo -e "files<<EOF" >> $GITHUB_OUTPUT
+          echo -e "$files" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Upload to GitHub Releases
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: v${{ inputs.tweak_version }}
+          name: ${{ env.current_date }} - v${{ env.youtube_version }} YouTubePlus v${{ inputs.tweak_version }}
+          files: ${{ steps.filelist.outputs.files }}
+          draft: true
+
+      - name: Output Release URL
+        run: |
+          echo "::notice::Release available at: https://github.com/${{ github.repository }}/releases"
